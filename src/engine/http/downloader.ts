@@ -122,6 +122,22 @@ export function buildRangeQueue(total: number, connections: number): SegmentView
   }));
 }
 
+function pickProbeFileName(
+  contentDisposition: string | null,
+  finalUrl: string,
+  originalUrl: string,
+): string {
+  const fromCd = parseContentDisposition(contentDisposition);
+  if (fromCd) return fromCd;
+  const fromFinal = guessFileNameFromUrl(finalUrl);
+  const fromOrig = guessFileNameFromUrl(originalUrl);
+  const isOpaqueUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fromFinal);
+  if ((isOpaqueUuid || !fromFinal.includes(".")) && fromOrig.includes(".")) {
+    return fromOrig;
+  }
+  return fromFinal;
+}
+
 export async function probeHttpSource(url: string, options: {
   carryCookies: boolean; headers?: Array<[string, string]>; signal?: AbortSignal; fetchImpl?: typeof fetch; timeoutMs?: number;
 }): Promise<ProbeResult> {
@@ -145,7 +161,7 @@ export async function probeHttpSource(url: string, options: {
     return {
       finalUrl: r.url || url, total, rangeSupported: r.status === 206 && total !== null && total > 0,
       etag: r.headers.get("etag"), lastModified: r.headers.get("last-modified"),
-      fileName: parseContentDisposition(r.headers.get("content-disposition")) ?? guessFileNameFromUrl(r.url || url),
+      fileName: pickProbeFileName(r.headers.get("content-disposition"), r.url || url, url),
     };
   } finally { await stream.close(); }
 }

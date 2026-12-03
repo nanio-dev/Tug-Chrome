@@ -54,18 +54,27 @@ function t(key: MessageKey, params?: Record<string, string | number>): string {
 
 async function loadCachedSettings(forceRefresh = false): Promise<Settings> {
   if (forceRefresh || !settingsInitialized) {
-    if (forceRefresh || !settingsInitPromise) {
-      settingsInitPromise = (async () => {
-        try {
-          const stored = await chrome.storage.local.get("tugWebSettings");
-          if (stored?.tugWebSettings) {
-            cachedSettings = normalizeSettings(stored.tugWebSettings as Partial<Settings>);
-          }
+    const promise = (async () => {
+      try {
+        const stored = await chrome.storage.local.get("tugWebSettings");
+        if (stored?.tugWebSettings) {
+          cachedSettings = normalizeSettings(stored.tugWebSettings as Partial<Settings>);
           settingsInitialized = true;
-        } catch {
-          // ignore
+          return;
         }
-      })();
+        // 若 chrome.storage.local 尚未同步，则向 offscreen/IndexedDB 拉取权威设置
+        const fromEngine = await forwardToOffscreen<Settings>("get_settings").catch(() => null);
+        if (fromEngine) {
+          cachedSettings = normalizeSettings(fromEngine);
+          await chrome.storage.local.set({ tugWebSettings: cachedSettings }).catch(() => {});
+        }
+        settingsInitialized = true;
+      } catch {
+        // ignore
+      }
+    })();
+    if (forceRefresh || !settingsInitPromise) {
+      settingsInitPromise = promise;
     }
     await settingsInitPromise;
   }
@@ -1074,6 +1083,7 @@ async function handleBackgroundCommand(req: ExtensionRequest): Promise<unknown> 
       cachedSettings = updated;
       if (updated.standaloneMode) disconnectHelperNative();
       settingsInitialized = true;
+      await chrome.storage.local.set({ tugWebSettings: updated }).catch(() => {});
       return updated;
     }
     default:
@@ -1177,7 +1187,7 @@ chrome.downloads?.onCreated.addListener(async (item) => {
     return;
   }
 
-  const settings = await loadCachedSettings();
+  const settings = await loadCachedSettings(true);
   const decision = shouldInterceptBrowserDownload(
     {
       url: item.url,
@@ -1196,9 +1206,17 @@ chrome.downloads?.onCreated.addListener(async (item) => {
   }
 
   const targetUrl = item.finalUrl || item.url;
-  const suggestedName = item.filename
-    ? guessFileNameFromUrl(item.filename)
-    : guessFileNameFromUrl(targetUrl);
+  const hasFileExt = (name: string) =>
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name) &&
+    /\.[a-z0-9]{1,12}$/i.test(name);
+  const browserFilename = item.filename ? guessFileNameFromUrl(item.filename) : null;
+  const origUrlName = item.url ? guessFileNameFromUrl(item.url) : null;
+  const finalUrlName = item.finalUrl ? guessFileNameFromUrl(item.finalUrl) : null;
+  // 优先采用浏览器已给出的文件名或原始/最终 URL 中带扩展名的文件名；若无扩展名则留空交给 Content-Disposition 探测
+  const preferredName =
+    (browserFilename && browserFilename !== "download" ? browserFilename : null) ??
+    (origUrlName && hasFileExt(origUrlName) ? origUrlName : null) ??
+    (finalUrlName && hasFileExt(finalUrlName) ? finalUrlName : null);
 
   if (decision.reason === "torrent_file") {
     try {
@@ -1212,10 +1230,9 @@ chrome.downloads?.onCreated.addListener(async (item) => {
   }
 
   try {
-    // 先在 Tug 创建任务，成功后再取消原浏览器下载，确保绝不丢失下载
     await forwardToOffscreen<TaskView, AddTaskInput>("add_task", {
       url: targetUrl,
-      fileName: suggestedName !== "download" ? suggestedName : null,
+      fileName: preferredName,
       referrer: item.referrer || null,
     });
 
